@@ -48,7 +48,10 @@ jobs:
         working-directory: frontend
 
   e2e:
-    runs-on: ubuntu-latest
+    # Pinned: ubuntu-latest now resolves to Ubuntu 26.04, and the locked Playwright
+    # (1.60.0) has no browser build for it, so `playwright install` fails there.
+    # Return to ubuntu-latest once Playwright is upgraded to a release that supports it.
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - name: Install uv
