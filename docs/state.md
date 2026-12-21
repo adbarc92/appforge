@@ -10,8 +10,8 @@ What survives between sessions. Read at the start of a session, append at the en
 
 ## Decisions
 
-- Hold the tag and release until e2e was green; successor works autonomously (2026-07-25): [STATUS.md](STATUS.md).
-- Each web run gets its own SQLite database, fixing the lock defect: [STATUS.md](STATUS.md).
+- Hold the tag and release until e2e was green; successor works autonomously (2026-07-25): [session log archive](Status-2026-07-25.md).
+- Each web run gets its own SQLite database, fixing the lock defect: [session log archive](Status-2026-07-25.md).
 - Dated Status-*.md, Roadmap and CoreDesignDocument are frozen history; STATUS.md supersedes them.
 
 ## Dead ends

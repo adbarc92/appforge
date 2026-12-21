@@ -8,7 +8,7 @@ Released as v1.0.0, feature-frozen, nothing in flight.
 
 - [index.md](index.md): every doc, one line each
 - [state.md](state.md): what is current, decided, dead, open
-- [STATUS.md](STATUS.md): canonical status and session log
+- [STATUS.md](STATUS.md): canonical status; v1.0 session log archived in [Status-2026-07-25.md](Status-2026-07-25.md)
 - [Engine design](superpowers/specs/2026-07-23-parallel-mcp-orchestration-engine-design.md)
 - Engine plans: [A](superpowers/plans/2026-07-23-mcp-orchestration-engine-plan-a-coordination-core.md), [B](superpowers/plans/2026-07-24-mcp-orchestration-engine-plan-b-server-workers.md), [C](superpowers/plans/2026-07-24-mcp-orchestration-engine-plan-c-evidence.md), [D](superpowers/plans/2026-07-24-mcp-orchestration-engine-plan-d-web-bridge.md)
 - [Documented run](runs/2026-07-24/run-summary.md)
@@ -28,4 +28,3 @@ Released as v1.0.0, feature-frozen, nothing in flight.
 
 - Treat the LangGraph-era docs (Roadmap, CoreDesignDocument, Status-*) as current; see [STATUS.md](STATUS.md)
 - Swap `stop_run`'s cancel for graceful shutdown; see [STATUS.md](STATUS.md)
-- Run Python without `uv run`; see [CLAUDE.md](../CLAUDE.md)
