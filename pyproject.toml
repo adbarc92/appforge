@@ -3,7 +3,7 @@ name = "appforge"
 version = "1.0.0"
 description = "Autonomous Development Team - A parallel-first multi-agent system"
 readme = "README.md"
-license = { text = "LicenseRef-MITNC-1.0" }
+license = {text = "MIT"}
 requires-python = ">=3.11"
 authors = [
     {name = "AppForge Contributors"}
@@ -21,6 +21,7 @@ keywords = [
 classifiers = [
     "Development Status :: 5 - Production/Stable",
     "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
