@@ -93,11 +93,10 @@ async def _release_run(project_id: str, handle: RunHandle) -> None:
     """Stop a run's processes, then forget it. No-op if already released."""
     if project_id not in _runs:
         return
-    try:
-        await _stop_safely(project_id, handle)
-    finally:
-        # Only now: until the processes are gone, shutdown() must still see them.
-        _runs.pop(project_id, None)
+    # Only forget the run after teardown finishes; if cancelled mid-teardown,
+    # keep it registered so shutdown() can still stop its processes.
+    await _stop_safely(project_id, handle)
+    _runs.pop(project_id, None)
 
 
 async def _abandon_run(project_id: str, room: str, handle: RunHandle) -> None:
