@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -14,6 +15,12 @@ import aiosqlite
 from backend.engine import scheduler as sch
 from backend.engine.models import SCHEMA_SQL, ClaimResult
 from backend.engine.phases import PhasesConfig
+
+
+def check_budget_limit(value: float) -> None:
+    # An infinite limit would also leak into get_run as `Infinity`, which is not JSON.
+    if not math.isfinite(value) or value < 0:
+        raise ValueError(f"budget_limit must be finite and >= 0, got {value!r}")
 
 
 class Store:
@@ -47,10 +54,16 @@ class Store:
         if str(parent) not in ("", "."):
             parent.mkdir(parents=True, exist_ok=True)
         self._db = await aiosqlite.connect(self.db_path)
-        self._db.row_factory = aiosqlite.Row
-        await self._db.execute("PRAGMA journal_mode=WAL")
-        await self._db.executescript(SCHEMA_SQL)
-        await self._db.commit()
+        try:
+            self._db.row_factory = aiosqlite.Row
+            await self._db.execute("PRAGMA journal_mode=WAL")
+            await self._db.executescript(SCHEMA_SQL)
+            await self._db.commit()
+        except BaseException:
+            # e.g. not a database file. An open connection owns a non-daemon
+            # thread, which would keep the process from ever exiting.
+            await self.close()
+            raise
 
     async def close(self) -> None:
         if self._db is not None:
@@ -74,6 +87,7 @@ class Store:
             raise
 
     async def create_run(self, run_id: str, idea: str, budget_limit: float) -> None:
+        check_budget_limit(budget_limit)
         entry = self.cfg.phase_names[0]  # order-0 phase (phase_names is order-sorted)
         async with self._db_lock, self._txn():
             now = self._now()
@@ -129,7 +143,11 @@ class Store:
             )
 
     async def _all_tasks(self, run_id: str) -> list[dict[str, Any]]:
-        cur = await self._db.execute("SELECT * FROM tasks WHERE run_id=?", (run_id,))
+        # Without ORDER BY, SQLite follows idx_tasks_ready, so tasks would change
+        # places as their status changes. rowid is the order they were seeded in.
+        cur = await self._db.execute(
+            "SELECT * FROM tasks WHERE run_id=? ORDER BY phase_order, rowid", (run_id,)
+        )
         rows = await cur.fetchall()
         out = []
         for r in rows:
@@ -139,7 +157,10 @@ class Store:
         return out
 
     async def _all_phases(self, run_id: str) -> list[dict[str, Any]]:
-        cur = await self._db.execute("SELECT * FROM phases WHERE run_id=?", (run_id,))
+        # Without ORDER BY, the primary key index returns them alphabetically.
+        cur = await self._db.execute(
+            "SELECT * FROM phases WHERE run_id=? ORDER BY phase_order", (run_id,)
+        )
         return [dict(r) for r in await cur.fetchall()]
 
     async def get_state(
@@ -158,11 +179,12 @@ class Store:
             if not keys:
                 return {}
             placeholders = ",".join("?" * len(keys))
-            q = f"SELECT key, value, version FROM state WHERE run_id=? AND key IN ({placeholders})"
+            q = f"SELECT key, value, version FROM state WHERE run_id=? AND key IN ({placeholders}) ORDER BY key"
             cur = await self._db.execute(q, (run_id, *keys))
         else:
             cur = await self._db.execute(
-                "SELECT key, value, version FROM state WHERE run_id=?", (run_id,)
+                "SELECT key, value, version FROM state WHERE run_id=? ORDER BY key",
+                (run_id,),
             )
         return {
             r["key"]: (json.loads(r["value"]), r["version"])
@@ -215,7 +237,7 @@ class Store:
                            WHERE run_id=? AND status='ready'
                              AND EXISTS (SELECT 1 FROM runs
                                          WHERE run_id=? AND status='running')
-                           ORDER BY phase_order, created_at LIMIT 1)
+                           ORDER BY phase_order, created_at, rowid LIMIT 1)
                          AND status='ready'
                        RETURNING task_id, run_id, phase, phase_order, agent_id, input, model, version""",
                     (worker_id, now, now + self.lease_s, run_id, run_id),

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import asyncio
 import contextlib
 import socket
@@ -11,7 +12,7 @@ import yaml
 from mcp.server.fastmcp import FastMCP
 
 from backend.engine.mcp_tools import register_tools
-from backend.engine.phases import PhasesConfig, load_downgrade_paths
+from backend.engine.phases import PhasesConfig, as_mapping, load_downgrade_paths
 from backend.engine.store import Store
 
 
@@ -24,10 +25,17 @@ def free_port() -> int:
 
 
 def base_models_from_config(path: str = "config/agents.yaml") -> dict[str, str]:
-    raw = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
-    return {
-        aid: a.get("llm", {}).get("model") for aid, a in raw.get("agents", {}).items()
-    }
+    raw = as_mapping(yaml.safe_load(Path(path).read_text(encoding="utf-8")), path)
+    models = {}
+    for aid, agent in as_mapping(raw.get("agents"), f"{path} agents").items():
+        where = f"{path} {aid}"
+        llm = as_mapping(as_mapping(agent, where).get("llm"), f"{where}.llm")
+        model = llm.get("model")
+        # An unquoted `model: 4.1` is a float, which every claim would choke on.
+        if model is not None and not isinstance(model, str):
+            raise ValueError(f"{where}.llm.model must be a string, got {model!r}")
+        models[aid] = model
+    return models
 
 
 def build_server(db_path, cfg=None, base_models=None, lease_s: float = 120.0):
@@ -78,12 +86,28 @@ async def serve(
         await store.close()
 
 
-if __name__ == "__main__":
-    import argparse
+def _db_arg(value: str) -> str:
+    # SQLite opens "" as a temporary database and deletes it on close.
+    if not value.strip():
+        raise argparse.ArgumentTypeError("must not be blank")
+    return value
 
+
+def _port_arg(value: str) -> int:
+    # 0 would bind a random port that is never reported to anyone.
+    if not value.isdecimal() or not 1 <= int(value) <= 65535:
+        raise argparse.ArgumentTypeError(f"must be 1-65535, got {value!r}")
+    return int(value)
+
+
+def main(argv: list[str] | None = None) -> None:
     p = argparse.ArgumentParser()
-    p.add_argument("--db", default="data/engine.db")
+    p.add_argument("--db", type=_db_arg, default="data/engine.db")
     p.add_argument("--host", default="127.0.0.1")
-    p.add_argument("--port", type=int, default=8800)
-    a = p.parse_args()
+    p.add_argument("--port", type=_port_arg, default=8800)
+    a = p.parse_args(argv)
     asyncio.run(serve(a.db, a.host, a.port))
+
+
+if __name__ == "__main__":
+    main()

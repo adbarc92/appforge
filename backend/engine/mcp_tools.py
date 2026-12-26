@@ -4,8 +4,23 @@ from __future__ import annotations
 
 import json
 import uuid
+from typing import Any
 
 from backend.engine.store import Store
+
+
+def _parse_json(text: str, name: str) -> Any:
+    """json.loads, minus the non-finite numbers JSON itself does not have.
+
+    Python reads NaN and Infinity (and overflows 1e999 to inf), then writes them
+    back out as bare NaN/Infinity, which a browser's JSON.parse rejects.
+    """
+    value = json.loads(text)
+    try:
+        json.dumps(value, allow_nan=False)
+    except ValueError as exc:
+        raise ValueError(f"{name} must not contain NaN or Infinity") from exc
+    return value
 
 
 def _parse_keys(keys_json: str) -> list[str] | None:
@@ -19,7 +34,7 @@ def _parse_keys(keys_json: str) -> list[str] | None:
 
 
 def _parse_state_writes(state_writes_json: str) -> dict | None:
-    writes = json.loads(state_writes_json)
+    writes = _parse_json(state_writes_json, "state_writes_json")
     # Falsy non-objects ([], "", 0) would otherwise complete with writes dropped.
     if writes is not None and not isinstance(writes, dict):
         raise ValueError("state_writes_json must be null or a JSON object")
@@ -45,7 +60,7 @@ def register_tools(mcp, store: Store) -> None:
         run_id: str, key: str, value_json: str, expected_version: int
     ) -> str:
         ok = await store.put_state(
-            run_id, key, json.loads(value_json), expected_version
+            run_id, key, _parse_json(value_json, "value_json"), expected_version
         )
         return json.dumps({"ok": ok})
 
@@ -66,7 +81,7 @@ def register_tools(mcp, store: Store) -> None:
             task_id,
             worker_id,
             version,
-            json.loads(result_json),
+            _parse_json(result_json, "result_json"),
             _parse_state_writes(state_writes_json),
         )
         return json.dumps({"ok": ok})
