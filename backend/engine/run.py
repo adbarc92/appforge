@@ -26,7 +26,7 @@ async def _drive_gates(url, run_id, auto_approve, timeout, poll):
     async with EngineClient(url) as c:
         while True:
             run = await c.get_run(run_id)
-            if run["status"] in ("done", "failed"):
+            if run["status"] in ("done", "failed", "unknown"):
                 return run
             if auto_approve:
                 for p in run["phases"]:
@@ -94,12 +94,17 @@ async def stop_run(handle: RunHandle) -> None:
     """Terminate worker subprocesses and cancel/await the server task."""
     for p in handle.procs:
         if p.returncode is None:
-            p.terminate()
+            # A worker may exit between the check and the signal; that must not
+            # abort the teardown of the remaining workers and the server.
+            with contextlib.suppress(ProcessLookupError):
+                p.terminate()
     for p in handle.procs:
         try:
             await asyncio.wait_for(p.wait(), timeout=5.0)
         except TimeoutError:
-            p.kill()
+            with contextlib.suppress(ProcessLookupError):
+                p.kill()
+            await p.wait()  # reap it, so no zombie outlives the server
     if handle.server_task is not None:
         handle.server_task.cancel()
         with contextlib.suppress(asyncio.CancelledError):

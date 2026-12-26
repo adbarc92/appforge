@@ -91,10 +91,13 @@ class EngineClient:
             error=error,
         )
 
-    async def submit_approval(self, run_id: str, phase: str, decision: str) -> None:
-        await self._call(
-            "submit_approval", run_id=run_id, phase=phase, decision=decision
-        )
+    async def submit_approval(self, run_id: str, phase: str, decision: str) -> bool:
+        """Resolve a pending gate; False if it was not pending (e.g. a double click)."""
+        return (
+            await self._call(
+                "submit_approval", run_id=run_id, phase=phase, decision=decision
+            )
+        )["ok"]
 
     async def get_run(self, run_id: str) -> dict:
         return await self._call("get_run", run_id=run_id)

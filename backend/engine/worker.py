@@ -15,7 +15,11 @@ from backend.engine.phases import PhasesConfig
 async def _heartbeat_loop(client, task_id, worker_id, interval):
     while True:
         await asyncio.sleep(interval)
-        if not await client.heartbeat(task_id, worker_id):
+        try:
+            alive = await client.heartbeat(task_id, worker_id)
+        except Exception:  # noqa: BLE001 - one blip must not forfeit the lease
+            continue
+        if not alive:
             return  # lost the lease
 
 
@@ -40,6 +44,10 @@ async def run_worker(
                 run = await client.get_run(run_id)
                 if run["status"] in ("done", "failed"):
                     return completed
+                if run["status"] == "unknown":
+                    # The run row is created before any worker starts, so it
+                    # will never appear; polling on would hang this process.
+                    raise RuntimeError(f"run {run_id!r} does not exist")
                 await asyncio.sleep(backoff)
                 backoff = min(backoff * 2, max_poll)
                 continue

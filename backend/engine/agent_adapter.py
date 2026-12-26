@@ -17,6 +17,19 @@ def _field(res: Any, name: str):
     return getattr(res, name, None)
 
 
+def _raise_on_error(res: Any, agent_id: str) -> None:
+    """Turn an agent's error *result* into an exception.
+
+    Agents report failure by returning {"status": "error", ...}. The worker only
+    retries on exceptions, so passing the result through would mark the task
+    done and store the error dict as the phase's artifact.
+    """
+    if _field(res, "status") == "error":
+        raise RuntimeError(
+            f"{agent_id} failed: {_field(res, 'error') or 'unknown error'}"
+        )
+
+
 def _artifact(res: Any):
     art = _field(res, "artifact")
     return art if art is not None else res
@@ -33,8 +46,10 @@ async def _run_clarify_loop(task_input, registry, max_questions):
     clarifier = registry.get("clarifying_pm")
     po = registry.get("product_owner")
     idea = task_input.get("idea", "")
-    questions: list[str] = []
-    answers: list[str] = []
+    # Dicts, not bare strings: clarifying_pm.jinja renders q.text / a.text under
+    # StrictUndefined, so strings raise as soon as there is a prior question.
+    questions: list[dict[str, Any]] = []
+    answers: list[dict[str, Any]] = []
     for _ in range(max_questions + 1):
         res = await clarifier.execute(
             {
@@ -44,6 +59,7 @@ async def _run_clarify_loop(task_input, registry, max_questions):
                 "mode": "autonomous",
             }
         )
+        _raise_on_error(res, "clarifying_pm")
         art = _artifact(res)
         prd = None
         if isinstance(art, dict):
@@ -55,10 +71,17 @@ async def _run_clarify_loop(task_input, registry, max_questions):
             return {"agent_id": "clarifying_pm", "output": prd}, {"prd": prd}
         if not question:
             break
-        questions.append(question)
+        index = len(questions)
+        questions.append({"text": question, "index": index})
         ans = await po.execute({"question": question})
+        _raise_on_error(ans, "product_owner")
         ans_art = _artifact(ans)
-        answers.append(ans_art if isinstance(ans_art, str) else str(ans_art))
+        answers.append(
+            {
+                "question_index": index,
+                "text": ans_art if isinstance(ans_art, str) else str(ans_art),
+            }
+        )
     # Fallback: synthesize a minimal PRD so the pipeline always advances in mock mode.
     prd = f"PRD for: {idea}"
     return {"agent_id": "clarifying_pm", "output": prd}, {"prd": prd}
@@ -74,5 +97,6 @@ async def run_agent_task(
     res = await agent.execute(
         dict(task_input, agent_id=agent_id, model=model, mode="autonomous")
     )
+    _raise_on_error(res, agent_id)
     value = _writes_value(res, writes_key)
     return {"agent_id": agent_id, "output": value}, {writes_key: value}

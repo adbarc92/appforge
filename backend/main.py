@@ -41,6 +41,14 @@ asgi_app = socketio.ASGIApp(sio, other_asgi_app=app, socketio_path="/socket.io")
 
 _BASE_MODELS = base_models_from_config()
 _runs: dict[str, dict[str, Any]] = {}  # project_id -> {handle, idea, poller, prev}
+_POLL_INTERVAL = 0.4
+_MAX_POLL_FAILURES = 5  # consecutive
+
+
+def _text_field(data: Any, key: str) -> str:
+    """A stripped string field from an untrusted Socket.IO payload, else ''."""
+    value = data.get(key) if isinstance(data, dict) else None
+    return value.strip() if isinstance(value, str) else ""
 
 
 @app.get("/health")
@@ -62,10 +70,26 @@ def _run_db_path() -> str:
     return str(base.with_name(f"{base.stem}-{uuid4().hex}{base.suffix}"))
 
 
+async def _abandon_run(project_id: str, room: str, handle: RunHandle) -> None:
+    """Report an unreachable run as failed and release its processes."""
+    try:
+        await sio.emit(
+            "phase_complete",
+            {"phase": 10, "summary": "run failed", "status": "failed"},
+            room=room,
+        )
+        await stop_run(handle)
+    except Exception as e:  # noqa: BLE001 - the server task may have crashed
+        logger.warning("web.abandon_error", project_id=project_id, error=str(e))
+    finally:
+        _runs.pop(project_id, None)
+
+
 async def _poll_and_emit(project_id: str, room: str) -> None:
     ctx = _runs[project_id]
     handle: RunHandle = ctx["handle"]
     prev = None
+    failures = 0
     while True:
         try:
             async with EngineClient(handle.url) as c:
@@ -75,9 +99,20 @@ async def _poll_and_emit(project_id: str, room: str) -> None:
                     k: v["value"]
                     for k, v in (await c.get_state(handle.run_id, keys)).items()
                 }
-        except Exception as e:  # noqa: BLE001 - server may be tearing down
-            logger.warning("web.poller_error", project_id=project_id, error=str(e))
-            return
+        except Exception as e:  # noqa: BLE001 - transient, or the server is gone
+            failures += 1
+            logger.warning(
+                "web.poller_error",
+                project_id=project_id,
+                error=str(e),
+                failures=failures,
+            )
+            if failures >= _MAX_POLL_FAILURES:
+                await _abandon_run(project_id, room, handle)
+                return
+            await asyncio.sleep(_POLL_INTERVAL)
+            continue
+        failures = 0
         for event, payload in webbridge.diff_to_events(prev, snap, state, _BASE_MODELS):
             await sio.emit(event, payload, room=room)
         prev = snap
@@ -95,7 +130,7 @@ async def _poll_and_emit(project_id: str, room: str) -> None:
             await stop_run(handle)
             _runs.pop(project_id, None)
             return
-        await asyncio.sleep(0.4)
+        await asyncio.sleep(_POLL_INTERVAL)
 
 
 @sio.event
@@ -105,7 +140,7 @@ async def connect(sid, environ, auth=None):  # noqa: ARG001
 
 @sio.event
 async def start_project(sid, data):
-    idea = (data or {}).get("idea", "").strip()
+    idea = _text_field(data, "idea")
     if not idea:
         return {"error": "idea required"}
     handle = await start_run(
@@ -132,23 +167,25 @@ async def _resolve_gate(project_id: str, decision: str) -> dict | None:
     if pending is None:
         return {"error": "no pending gate"}
     async with EngineClient(ctx["handle"].url) as c:
-        await c.submit_approval(project_id, pending["name"], decision)
+        # `prev` can be one poll stale, so the store has the final say.
+        if not await c.submit_approval(project_id, pending["name"], decision):
+            return {"error": "no pending gate"}
     return None
 
 
 @sio.event
 async def approve(sid, data):  # noqa: ARG001
-    return await _resolve_gate((data or {}).get("project_id", ""), "approved")
+    return await _resolve_gate(_text_field(data, "project_id"), "approved")
 
 
 @sio.event
 async def reject(sid, data):  # noqa: ARG001
-    return await _resolve_gate((data or {}).get("project_id", ""), "rejected")
+    return await _resolve_gate(_text_field(data, "project_id"), "rejected")
 
 
 @sio.event
 async def load_project(sid, data):
-    project_id = (data or {}).get("project_id", "")
+    project_id = _text_field(data, "project_id")
     ctx = _runs.get(project_id)
     if not ctx:
         return {"error": "project not found"}

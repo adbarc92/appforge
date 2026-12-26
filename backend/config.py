@@ -18,22 +18,28 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 CONFIG_DIR = REPO_ROOT / "config"
 
 
-def _env_bool(name: str, default: bool) -> bool:
+def _env_raw(name: str) -> str | None:
+    """The variable's value, treating blank as unset (a bare `NAME=` in .env)."""
     raw = os.getenv(name)
+    return raw if raw and raw.strip() else None
+
+
+def _env_bool(name: str, default: bool) -> bool:
+    raw = _env_raw(name)
     if raw is None:
         return default
     return raw.strip().lower() in {"1", "true", "yes", "on"}
 
 
 def _env_float(name: str, default: float) -> float:
-    raw = os.getenv(name)
+    raw = _env_raw(name)
     if raw is None:
         return default
     return float(raw)
 
 
 def _env_int(name: str, default: int) -> int:
-    raw = os.getenv(name)
+    raw = _env_raw(name)
     if raw is None:
         return default
     return int(raw)

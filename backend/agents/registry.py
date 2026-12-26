@@ -26,6 +26,7 @@ import structlog
 import yaml
 
 from backend.agents.base_agent import AgentConfig, InstrumentedAgent
+from backend.atomic_io import atomic_write_text
 
 logger = structlog.get_logger(__name__)
 
@@ -53,9 +54,13 @@ _REAL_AGENT_CLASSES: dict[str, tuple[str, str]] = {
 
 
 def _mock_agents_enabled() -> bool:
-    """Read MOCK_AGENTS at call time so tests can monkeypatch env vars."""
-    raw = os.getenv("MOCK_AGENTS", "true")
-    return raw.strip().lower() in {"1", "true", "yes", "on"}
+    """Read MOCK_AGENTS at call time so tests can monkeypatch env vars.
+
+    Blank counts as unset: `MOCK_AGENTS=` must not silently select the real,
+    billable agents.
+    """
+    raw = os.getenv("MOCK_AGENTS", "").strip() or "true"
+    return raw.lower() in {"1", "true", "yes", "on"}
 
 
 class AgentRegistry:
@@ -116,10 +121,19 @@ class AgentRegistry:
             raise FileNotFoundError(f"Config file not found: {self.config_path}")
 
         with self._lock:
-            with open(self.config_path) as f:
+            # Taken before the read: an edit landing mid-load then still looks
+            # newer than what we loaded, so the watcher picks it up.
+            mtime = os.path.getmtime(self.config_path)
+            with open(self.config_path, encoding="utf-8") as f:
                 raw_config = yaml.safe_load(f)
 
+            # An empty file is an error, not "zero agents": the watcher can catch
+            # an editor between truncate and write, and must keep the old config.
+            if not isinstance(raw_config, dict):
+                raise ValueError(f"{self.config_path} is empty or not a mapping")
             agents_data = raw_config.get("agents", {})
+            if not isinstance(agents_data, dict):
+                raise ValueError(f"{self.config_path}: 'agents' must be a mapping")
             new_configs: dict[str, AgentConfig] = {}
 
             for agent_id, agent_data in agents_data.items():
@@ -153,7 +167,7 @@ class AgentRegistry:
                     ) from e
 
             self._configs = new_configs
-            self._config_mtime = os.path.getmtime(self.config_path)
+            self._config_mtime = mtime
             self._last_load_time = datetime.now()
 
             logger.info(
@@ -406,7 +420,7 @@ class AgentRegistry:
         """Save current configuration back to YAML."""
         with self._lock:
             # Load existing file to preserve non-agent sections
-            with open(self.config_path) as f:
+            with open(self.config_path, encoding="utf-8") as f:
                 raw_config = yaml.safe_load(f)
 
             # Update agents section
@@ -415,9 +429,12 @@ class AgentRegistry:
                     raw_config["agents"][agent_id]["module"] = config.module
                     raw_config["agents"][agent_id]["class_name"] = config.class_name
 
-            # Write back
-            with open(self.config_path, "w") as f:
-                yaml.safe_dump(raw_config, f, default_flow_style=False, sort_keys=False)
+            # Write back atomically: this is the live agents.yaml, and truncating
+            # it in place would lose every agent if the dump failed midway.
+            atomic_write_text(
+                self.config_path,
+                yaml.safe_dump(raw_config, default_flow_style=False, sort_keys=False),
+            )
 
             # Update mtime to prevent reload trigger
             self._config_mtime = os.path.getmtime(self.config_path)

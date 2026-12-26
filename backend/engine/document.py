@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+from backend.atomic_io import atomic_write_text
+
 _PHASE_ORDER = ["clarify", "design", "code", "test", "deploy", "iterate"]
 
 
@@ -22,11 +24,12 @@ def write_run_docs(result: dict, out_dir: str) -> list[str]:
     pids = result.get("worker_pids", [])
 
     def pid_for(owner: str | None) -> str:
-        if owner and owner.startswith("w"):
-            try:
-                return f"pid {pids[int(owner[1:])]}"
-            except (ValueError, IndexError):
-                return owner
+        # isdecimal, not int(): "w-1" would index from the end and credit the
+        # work to the wrong process.
+        if owner and owner.startswith("w") and owner[1:].isdecimal():
+            index = int(owner[1:])
+            if index < len(pids):
+                return f"pid {pids[index]}"
         return owner or "-"
 
     lines = [
@@ -55,9 +58,9 @@ def write_run_docs(result: dict, out_dir: str) -> list[str]:
     lines += ["", "## Phase dependency graph", "", _dag_mermaid()]
 
     summary_p = out / "run-summary.md"
-    summary_p.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    atomic_write_text(summary_p, "\n".join(lines) + "\n")
     snap_p = out / "snapshot.json"
-    snap_p.write_text(json.dumps(snap, indent=2), encoding="utf-8")
+    atomic_write_text(snap_p, json.dumps(snap, indent=2))
     dag_p = out / "dag.md"
-    dag_p.write_text(_dag_mermaid(), encoding="utf-8")
+    atomic_write_text(dag_p, _dag_mermaid())
     return [str(summary_p), str(snap_p), str(dag_p)]

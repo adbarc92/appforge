@@ -8,6 +8,24 @@ import uuid
 from backend.engine.store import Store
 
 
+def _parse_keys(keys_json: str) -> list[str] | None:
+    keys = json.loads(keys_json)
+    if keys is None:
+        return None
+    # A JSON string would otherwise be queried one character at a time.
+    if not isinstance(keys, list) or not all(isinstance(k, str) for k in keys):
+        raise ValueError("keys_json must be null or a JSON array of strings")
+    return keys
+
+
+def _parse_state_writes(state_writes_json: str) -> dict | None:
+    writes = json.loads(state_writes_json)
+    # Falsy non-objects ([], "", 0) would otherwise complete with writes dropped.
+    if writes is not None and not isinstance(writes, dict):
+        raise ValueError("state_writes_json must be null or a JSON object")
+    return writes
+
+
 def register_tools(mcp, store: Store) -> None:
     @mcp.tool()
     async def create_run(idea: str, budget_limit: float = 200.0) -> str:
@@ -17,8 +35,7 @@ def register_tools(mcp, store: Store) -> None:
 
     @mcp.tool()
     async def get_state(run_id: str, keys_json: str = "null") -> str:
-        keys = json.loads(keys_json)
-        state = await store.get_state(run_id, keys)
+        state = await store.get_state(run_id, _parse_keys(keys_json))
         return json.dumps(
             {k: {"value": v[0], "version": v[1]} for k, v in state.items()}
         )
@@ -50,7 +67,7 @@ def register_tools(mcp, store: Store) -> None:
             worker_id,
             version,
             json.loads(result_json),
-            json.loads(state_writes_json),
+            _parse_state_writes(state_writes_json),
         )
         return json.dumps({"ok": ok})
 
@@ -65,8 +82,8 @@ def register_tools(mcp, store: Store) -> None:
 
     @mcp.tool()
     async def submit_approval(run_id: str, phase: str, decision: str) -> str:
-        await store.submit_approval(run_id, phase, decision)
-        return json.dumps({"ok": True})
+        ok = await store.submit_approval(run_id, phase, decision)
+        return json.dumps({"ok": ok})
 
     @mcp.tool()
     async def get_run(run_id: str) -> str:
