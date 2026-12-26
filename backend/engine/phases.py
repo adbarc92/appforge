@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import math
 import os
 from dataclasses import dataclass
+from graphlib import CycleError, TopologicalSorter
 from pathlib import Path
+from typing import Any
 
 import yaml
 
@@ -26,6 +29,97 @@ class PhaseSpec:
     agents: dict[str, AgentSpec]
 
 
+class _UniqueKeyLoader(yaml.SafeLoader):
+    """SafeLoader that rejects duplicate mapping keys.
+
+    PyYAML silently keeps the last duplicate, so listing an agent id twice in a
+    phase would drop the first agent from the pipeline without a word.
+    """
+
+    def construct_mapping(self, node, deep=False):
+        seen = set()
+        for key_node, _ in node.value:
+            if (
+                not isinstance(key_node, yaml.ScalarNode)
+                or key_node.tag == "tag:yaml.org,2002:merge"  # `<<: *anchor`
+            ):
+                continue
+            key = self.construct_object(key_node)
+            if key in seen:
+                raise ValueError(
+                    f"duplicate key {key!r} on line {key_node.start_mark.line + 1}"
+                )
+            seen.add(key)
+        return super().construct_mapping(node, deep=deep)
+
+
+def _str_list(value: Any, where: str) -> list[str]:
+    """Validate an optional list of names.
+
+    A bare string must be rejected, not iterated: list("prd") is ['p','r','d'].
+    """
+    if value is None:
+        return []
+    if not isinstance(value, list) or not all(isinstance(v, str) and v for v in value):
+        raise ValueError(f"{where} must be a list of names, got {value!r}")
+    return list(value)
+
+
+def _name(value: Any, where: str) -> str:
+    if not isinstance(value, str) or not value:
+        raise ValueError(f"{where} must be a non-empty string, got {value!r}")
+    return value
+
+
+def _sim_cost(value: Any, where: str) -> float:
+    try:
+        cost = 0.0 if value is None else float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{where} must be a number, got {value!r}") from exc
+    if not math.isfinite(cost) or cost < 0:
+        raise ValueError(f"{where} must be finite and >= 0, got {value!r}")
+    return cost
+
+
+def _parse_agent(agent_id: Any, raw: Any, phase: str) -> AgentSpec:
+    where = f"{phase}.{agent_id}"
+    _name(agent_id, f"{phase} agent id")
+    if not isinstance(raw, dict):
+        raise ValueError(f"{where} must be a mapping, got {raw!r}")
+    return AgentSpec(
+        agent_id=agent_id,
+        reads=_str_list(raw.get("reads"), f"{where}.reads"),
+        writes=_name(raw.get("writes"), f"{where}.writes"),
+        sim_cost=_sim_cost(raw.get("sim_cost"), f"{where}.sim_cost"),
+        depends_on=_str_list(raw.get("depends_on"), f"{where}.depends_on"),
+    )
+
+
+def _parse_phase(raw: Any) -> PhaseSpec:
+    if not isinstance(raw, dict):
+        raise ValueError(f"each phase must be a mapping, got {raw!r}")
+    name = _name(raw.get("name"), "phase name")
+    try:
+        order = int(raw.get("order"))
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            f"{name}.order must be an integer, got {raw.get('order')!r}"
+        ) from exc
+    # YAML reads a bare `no`/`off` as False, which would otherwise count as a gate.
+    gate = raw.get("gate")
+    gate = "none" if gate is None else _name(gate, f"{name}.gate")
+    agents = raw.get("agents")
+    if not isinstance(agents, dict) or not agents:
+        # A phase with no tasks can never complete, so the run would hang there.
+        raise ValueError(f"{name} must define at least one agent")
+    return PhaseSpec(
+        name=name,
+        order=order,
+        gate=gate,
+        agents={aid: _parse_agent(aid, a, name) for aid, a in agents.items()},
+    )
+
+
 class PhasesConfig:
     def __init__(self, phases: list[PhaseSpec]):
         self._phases = sorted(phases, key=lambda p: p.order)
@@ -33,29 +127,13 @@ class PhasesConfig:
 
     @classmethod
     def load(cls, path: str | None = None) -> PhasesConfig:
-        path = path or os.getenv("APPFORGE_PHASES", "config/phases.yaml")
-        raw = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
-        phases: list[PhaseSpec] = []
-        for p in raw["phases"]:
-            agents = {
-                aid: AgentSpec(
-                    agent_id=aid,
-                    reads=list(a.get("reads", [])),
-                    writes=a["writes"],
-                    sim_cost=float(a.get("sim_cost", 0.0)),
-                    depends_on=list(a.get("depends_on", [])),
-                )
-                for aid, a in p["agents"].items()
-            }
-            phases.append(
-                PhaseSpec(
-                    name=p["name"],
-                    order=int(p["order"]),
-                    gate=p.get("gate", "none"),
-                    agents=agents,
-                )
-            )
-        cfg = cls(phases)
+        path = path or os.getenv("APPFORGE_PHASES") or "config/phases.yaml"
+        text = Path(path).read_text(encoding="utf-8")
+        raw = yaml.load(text, Loader=_UniqueKeyLoader)  # a SafeLoader subclass
+        phases = raw.get("phases") if isinstance(raw, dict) else None
+        if not isinstance(phases, list) or not phases:
+            raise ValueError(f"{path} must define a non-empty 'phases' list")
+        cfg = cls([_parse_phase(p) for p in phases])
         cfg._validate()
         return cfg
 
@@ -63,6 +141,8 @@ class PhasesConfig:
         orders = [p.order for p in self._phases]
         if orders != list(range(len(self._phases))):
             raise ValueError(f"phase orders must be 0..N-1, got {orders}")
+        if len(self._by_name) != len(self._phases):
+            raise ValueError(f"phase names must be unique, got {self.phase_names}")
         for p in self._phases:
             for aid, spec in p.agents.items():
                 for dep in spec.depends_on:
@@ -72,6 +152,15 @@ class PhasesConfig:
                         raise ValueError(
                             f"{p.name}.{aid} depends on unknown intra-phase agent {dep!r}"
                         )
+            # Agents in a cycle never become ready, which would hang the run.
+            try:
+                TopologicalSorter(
+                    {aid: spec.depends_on for aid, spec in p.agents.items()}
+                ).prepare()
+            except CycleError as exc:
+                raise ValueError(
+                    f"{p.name} has a dependency cycle: {' -> '.join(exc.args[1])}"
+                ) from exc
 
     @property
     def phase_names(self) -> list[str]:
@@ -91,6 +180,5 @@ class PhasesConfig:
 
 
 def load_downgrade_paths(path: str = "config/budget.yaml") -> dict[str, str]:
-    return yaml.safe_load(Path(path).read_text(encoding="utf-8")).get(
-        "downgrade_paths", {}
-    )
+    raw = yaml.safe_load(Path(path).read_text(encoding="utf-8")) or {}
+    return raw.get("downgrade_paths") or {}

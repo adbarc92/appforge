@@ -59,11 +59,17 @@ class Store:
 
     @asynccontextmanager
     async def _txn(self):
-        """Commit on success, rollback on any exception. Caller must already hold _db_lock."""
+        """Commit on success, rollback on any exception. Caller must already hold _db_lock.
+
+        BaseException, not Exception: asyncio.CancelledError is a BaseException,
+        and a cancelled operation that skipped the rollback would leave its
+        half-applied writes in the open transaction for the NEXT operation on
+        this connection to commit.
+        """
         try:
             yield
             await self._db.commit()
-        except Exception:
+        except BaseException:
             await self._db.rollback()
             raise
 
@@ -139,7 +145,18 @@ class Store:
     async def get_state(
         self, run_id: str, keys: list[str] | None = None
     ) -> dict[str, tuple[Any, int]]:
-        if keys:
+        """Read state for a run. ``keys=None`` means every key; ``[]`` means none."""
+        # The lock matters for reads too: they share the writer's connection, so
+        # an unlocked read sees another operation's uncommitted rows.
+        async with self._db_lock:
+            return await self._get_state_locked(run_id, keys)
+
+    async def _get_state_locked(
+        self, run_id: str, keys: list[str] | None = None
+    ) -> dict[str, tuple[Any, int]]:
+        if keys is not None:
+            if not keys:
+                return {}
             placeholders = ",".join("?" * len(keys))
             q = f"SELECT key, value, version FROM state WHERE run_id=? AND key IN ({placeholders})"
             cur = await self._db.execute(q, (run_id, *keys))
@@ -196,10 +213,12 @@ class Store:
                        WHERE task_id = (
                            SELECT task_id FROM tasks
                            WHERE run_id=? AND status='ready'
+                             AND EXISTS (SELECT 1 FROM runs
+                                         WHERE run_id=? AND status='running')
                            ORDER BY phase_order, created_at LIMIT 1)
                          AND status='ready'
                        RETURNING task_id, run_id, phase, phase_order, agent_id, input, model, version""",
-                    (worker_id, now, now + self.lease_s, run_id),
+                    (worker_id, now, now + self.lease_s, run_id, run_id),
                 )
                 row = await cur.fetchone()
                 if row is None:
@@ -216,10 +235,15 @@ class Store:
                             (model, row["task_id"]),
                         )
                     input_keys = json.loads(row["input"]).get("input_keys", [])
-                    state = (
-                        await self.get_state(run_id, input_keys) if input_keys else {}
-                    )
+                    state = await self._get_state_locked(run_id, input_keys)
                     resolved_input = {k: v[0] for k, v in state.items()}
+                    if "idea" in input_keys and "idea" not in resolved_input:
+                        # The user's idea lives on the run row, not in `state`;
+                        # without this the first agent is handed an empty input.
+                        cur = await self._db.execute(
+                            "SELECT idea FROM runs WHERE run_id=?", (run_id,)
+                        )
+                        resolved_input["idea"] = (await cur.fetchone())["idea"]
                     result = ClaimResult(
                         task_id=row["task_id"],
                         run_id=row["run_id"],
@@ -243,23 +267,51 @@ class Store:
                 rowcount = cur.rowcount
             return rowcount == 1
 
+    async def _retry_or_fail_locked(
+        self, task_id: str, run_id: str, attempts: int
+    ) -> None:
+        """Requeue a task for its next attempt, or fail it (and the run) at the cap."""
+        if attempts >= self.MAX_ATTEMPTS:
+            await self._db.execute(
+                "UPDATE tasks SET status='failed', attempts=?, lease_expires=NULL WHERE task_id=?",
+                (attempts, task_id),
+            )
+            await self._db.execute(
+                "UPDATE runs SET status='failed' WHERE run_id=?", (run_id,)
+            )
+        else:
+            await self._db.execute(
+                "UPDATE tasks SET status='ready', owner=NULL, version=version+1, attempts=?, lease_expires=NULL WHERE task_id=?",
+                (attempts, task_id),
+            )
+
     async def reap_expired(self) -> int:
+        """Reclaim tasks whose lease lapsed; returns how many were reclaimed.
+
+        A lapsed lease counts against the same attempts cap as fail_task.
+        Otherwise a task that kills its worker is handed out forever.
+        """
         async with self._db_lock:
             async with self._txn():
                 cur = await self._db.execute(
-                    """UPDATE tasks
-                       SET status='ready', owner=NULL, version=version+1, attempts=attempts+1, lease_expires=NULL
+                    """SELECT task_id, run_id, attempts FROM tasks
                        WHERE status IN ('claimed','running') AND lease_expires IS NOT NULL AND lease_expires < ?""",
                     (self._now(),),
                 )
-                rowcount = cur.rowcount
-            return rowcount
+                expired = list(await cur.fetchall())
+                for t in expired:
+                    await self._retry_or_fail_locked(
+                        t["task_id"], t["run_id"], t["attempts"] + 1
+                    )
+            return len(expired)
 
     async def spend_total(self, run_id: str) -> float:
-        cur = await self._db.execute(
-            "SELECT COALESCE(SUM(cost),0) AS s FROM spend WHERE run_id=?", (run_id,)
-        )
-        return (await cur.fetchone())["s"]
+        async with self._db_lock:
+            cur = await self._db.execute(
+                "SELECT COALESCE(SUM(cost),0) AS s FROM spend WHERE run_id=?",
+                (run_id,),
+            )
+            return (await cur.fetchone())["s"]
 
     async def _advance_locked(self, run_id: str) -> None:
         now = self._now()
@@ -342,30 +394,32 @@ class Store:
                 )
             ).fetchone()
             if trow is not None:
-                attempts = trow["attempts"] + 1
-                if attempts >= self.MAX_ATTEMPTS:
-                    await self._db.execute(
-                        "UPDATE tasks SET status='failed', attempts=? WHERE task_id=?",
-                        (attempts, task_id),
-                    )
-                    await self._db.execute(
-                        "UPDATE runs SET status='failed' WHERE run_id=?",
-                        (trow["run_id"],),
-                    )
-                else:
-                    await self._db.execute(
-                        "UPDATE tasks SET status='ready', owner=NULL, version=version+1, attempts=? WHERE task_id=?",
-                        (attempts, task_id),
-                    )
+                await self._retry_or_fail_locked(
+                    task_id, trow["run_id"], trow["attempts"] + 1
+                )
 
-    async def submit_approval(self, run_id: str, phase: str, decision: str) -> None:
+    async def submit_approval(self, run_id: str, phase: str, decision: str) -> bool:
+        """Resolve a PENDING gate. Returns False if there was none to resolve.
+
+        Only a pending gate may transition. Without that guard a duplicate or
+        early decision could open a phase whose predecessors never ran, or
+        re-run an already approved phase underneath its successors.
+        """
+        if decision not in ("approved", "rejected"):
+            raise ValueError(
+                f"decision must be 'approved' or 'rejected', got {decision!r}"
+            )
+        if phase not in self.cfg.phase_names:
+            raise ValueError(f"unknown phase {phase!r}")
         async with self._db_lock, self._txn():
             now = self._now()
+            cur = await self._db.execute(
+                "UPDATE phases SET gate=? WHERE run_id=? AND name=? AND gate='pending'",
+                (decision, run_id, phase),
+            )
+            if cur.rowcount != 1:
+                return False
             if decision == "approved":
-                await self._db.execute(
-                    "UPDATE phases SET gate='approved' WHERE run_id=? AND name=?",
-                    (run_id, phase),
-                )
                 order = self.cfg.order_of(phase)
                 nxt = next(
                     (
@@ -381,18 +435,26 @@ class Store:
                         (run_id, nxt),
                     )
                     await self._seed_phase_locked(run_id, nxt, now)
-            elif decision == "rejected":
+            else:
                 await self._db.execute(
-                    "UPDATE phases SET gate='rejected', status='open' WHERE run_id=? AND name=?",
+                    "UPDATE phases SET status='open' WHERE run_id=? AND name=?",
                     (run_id, phase),
                 )
+                # A revision is new work: failures from the round the human just
+                # rejected must not eat into its attempts cap.
                 await self._db.execute(
-                    "UPDATE tasks SET status='blocked', owner=NULL WHERE run_id=? AND phase=?",
+                    "UPDATE tasks SET status='blocked', owner=NULL, attempts=0, lease_expires=NULL WHERE run_id=? AND phase=?",
                     (run_id, phase),
                 )
             await self._recompute_ready_locked(run_id)
+            return True
 
     async def snapshot(self, run_id: str) -> dict:
+        """Consistent view of a run; status is 'unknown' if there is no such run."""
+        async with self._db_lock:
+            return await self._snapshot_locked(run_id)
+
+    async def _snapshot_locked(self, run_id: str) -> dict:
         cur = await self._db.execute(
             "SELECT status FROM runs WHERE run_id=?", (run_id,)
         )
@@ -401,8 +463,8 @@ class Store:
         phases = await self._all_phases(run_id)
         tasks = await self._all_tasks(run_id)
         terminal = max(phases, key=lambda p: p["phase_order"]) if phases else None
-        if run_status == "failed":
-            status = "failed"
+        if run_status in ("failed", "unknown"):
+            status = run_status
         elif terminal is not None and terminal["status"] == "complete":
             status = "done"
         else:

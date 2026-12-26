@@ -67,7 +67,12 @@ def to_project_state(snapshot: dict, idea: str, state: dict) -> dict:
                 "kind": kind,
             }
             break
-    open_phase = next((p for p in snapshot["phases"] if p["status"] == "open"), None)
+    # At a gate, and once the run is done, no phase is open: report the furthest
+    # completed phase rather than snapping back to clarify.
+    current = next((p for p in snapshot["phases"] if p["status"] == "open"), None)
+    if current is None:
+        completed = [p for p in snapshot["phases"] if p["status"] == "complete"]
+        current = max(completed, key=lambda p: phase_number(p["name"]), default=None)
     fe_status = {"done": "complete", "failed": "failed"}.get(
         snapshot["status"], "running"
     )
@@ -86,7 +91,7 @@ def to_project_state(snapshot: dict, idea: str, state: dict) -> dict:
         "agents": agents,
         "approval_pending": pending,
         "budget": budget,
-        "phase": phase_number(open_phase["name"]) if open_phase else 3,
+        "phase": phase_number(current["name"]) if current else 3,
         "prd": state.get("prd"),
         "status": fe_status,
         "adr": state.get("adr"),

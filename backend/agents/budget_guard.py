@@ -132,10 +132,20 @@ class BudgetGuard(InstrumentedAgent):
     def _load_config(self) -> None:
         """Load budget configuration from YAML."""
         if self.config_path.exists():
-            with open(self.config_path) as f:
-                self.budget_config = yaml.safe_load(f)
+            with open(self.config_path, encoding="utf-8") as f:
+                loaded = yaml.safe_load(f)
+            # Only an empty file means "use the defaults". Any other non-mapping
+            # is malformed and must not silently grant the default limit.
+            if loaded is None:
+                loaded = {}
+            if not isinstance(loaded, dict):
+                raise ValueError(
+                    f"{self.config_path}: budget config must be a mapping, "
+                    f"got {loaded!r}"
+                )
+            self.budget_config = loaded
 
-            self.downgrade_paths = self.budget_config.get("downgrade_paths", {})
+            self.downgrade_paths = self.budget_config.get("downgrade_paths") or {}
 
             budget = self.budget_config.get("budget", {})
             self.state.hard_limit = budget.get("hard_limit", 200.0)
@@ -259,7 +269,12 @@ class BudgetGuard(InstrumentedAgent):
             return False, "Budget is paused. Use /approve_budget_override to continue."
 
         projected_total = self.state.total_spent + estimated_cost
-        projected_ratio = projected_total / self.state.hard_limit
+        # A zero limit is an exhausted budget, as in BudgetState.spend_ratio.
+        projected_ratio = (
+            projected_total / self.state.hard_limit
+            if self.state.hard_limit > 0
+            else 1.0
+        )
 
         if projected_ratio >= 1.0:
             return False, f"Would exceed budget limit (${self.state.hard_limit:.2f})"
@@ -360,6 +375,11 @@ class BudgetGuard(InstrumentedAgent):
 
         if new_limit is not None:
             self.state.hard_limit = new_limit
+            # Re-arm the thresholds the new limit moved back below; otherwise
+            # record_spend never reports crossing them a second time.
+            self.state.current_threshold = min(
+                self.state.current_threshold, self.get_threshold_action()[0]
+            )
 
         self._log_event(
             "override_approved",

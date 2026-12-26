@@ -21,7 +21,7 @@ from typing import Any
 
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import HumanMessage, SystemMessage
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, Field, ValidationError, field_validator
 
 from backend.agents.base_agent import (
     AgentTask,
@@ -42,6 +42,12 @@ class ClarifyingResponse(BaseModel):
     next_question: str | None = Field(default=None)
     final_prd: str | None = Field(default=None)
     done: bool = Field(default=False)
+
+    @field_validator("next_question", "final_prd")
+    @classmethod
+    def _blank_is_none(cls, value: str | None) -> str | None:
+        """Models often send "" for null; a blank PRD must not mask a question."""
+        return value if value and value.strip() else None
 
 
 class ClarifyingPMAgent(InstrumentedAgent):
@@ -172,9 +178,20 @@ class ClarifyingPMAgent(InstrumentedAgent):
 
     @staticmethod
     def _parse(text: str) -> ClarifyingResponse | None:
-        """Parse a JSON LLM response into a `ClarifyingResponse`, or None."""
+        """Parse a JSON LLM response into a `ClarifyingResponse`, or None.
+
+        Strips Markdown code fences (```json ... ```) if present before parsing.
+        """
+        if not isinstance(text, str):  # content can be a list of blocks
+            return None
+        cleaned = text.strip()
+        if cleaned.startswith("```"):
+            lines = cleaned.splitlines()[1:]
+            if lines and lines[-1].strip().startswith("```"):
+                lines = lines[:-1]
+            cleaned = "\n".join(lines).strip()
         try:
-            data = json.loads(text)
+            data = json.loads(cleaned)
             return ClarifyingResponse.model_validate(data)
         except (json.JSONDecodeError, ValidationError):
             return None
