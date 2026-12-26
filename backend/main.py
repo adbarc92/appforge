@@ -73,12 +73,20 @@ def _run_db_path() -> str:
 async def _abandon_run(project_id: str, room: str, handle: RunHandle) -> None:
     """Report an unreachable run as failed and release its processes."""
     try:
-        await sio.emit(
-            "phase_complete",
-            {"phase": 10, "summary": "run failed", "status": "failed"},
-            room=room,
-        )
-        await stop_run(handle)
+        try:
+            await sio.emit(
+                "phase_complete",
+                {"phase": 10, "summary": "run failed", "status": "failed"},
+                room=room,
+            )
+        except Exception as e:  # noqa: BLE001 - reporting is best effort
+            logger.warning(
+                "web.abandon_notify_error", project_id=project_id, error=str(e)
+            )
+        finally:
+            # _runs is about to forget the handle, so this is the last chance to
+            # release the workers and server, even if the emit was cancelled.
+            await stop_run(handle)
     except Exception as e:  # noqa: BLE001 - the server task may have crashed
         logger.warning("web.abandon_error", project_id=project_id, error=str(e))
     finally:

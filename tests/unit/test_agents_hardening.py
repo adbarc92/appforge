@@ -148,6 +148,13 @@ def test_empty_budget_config_uses_defaults(tmp_path, monkeypatch, config):
     assert guard.downgrade_model_for("gpt-4o") is None
 
 
+@pytest.mark.parametrize("config", ["false\n", "0\n", "[]\n", '""\n', "- a\n"])
+def test_budget_config_that_is_not_a_mapping_is_rejected(tmp_path, monkeypatch, config):
+    """Falsy roots used to be read as an empty file, granting the $200 default."""
+    with pytest.raises(ValueError, match="must be a mapping"):
+        _guard(tmp_path, monkeypatch, config)
+
+
 def test_raising_the_limit_rearms_the_thresholds(tmp_path, monkeypatch):
     guard = _guard(tmp_path, monkeypatch, BUDGET_YAML)
     assert guard.record_spend("a", 96.0) == BudgetAction.REQUIRE_ACK

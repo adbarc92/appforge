@@ -133,7 +133,17 @@ class BudgetGuard(InstrumentedAgent):
         """Load budget configuration from YAML."""
         if self.config_path.exists():
             with open(self.config_path, encoding="utf-8") as f:
-                self.budget_config = yaml.safe_load(f) or {}
+                loaded = yaml.safe_load(f)
+            # Only an empty file means "use the defaults". Any other non-mapping
+            # is malformed and must not silently grant the default limit.
+            if loaded is None:
+                loaded = {}
+            if not isinstance(loaded, dict):
+                raise ValueError(
+                    f"{self.config_path}: budget config must be a mapping, "
+                    f"got {loaded!r}"
+                )
+            self.budget_config = loaded
 
             self.downgrade_paths = self.budget_config.get("downgrade_paths") or {}
 

@@ -3,6 +3,8 @@
 Handlers are called directly; the engine client and process control are faked.
 """
 
+import asyncio
+
 import pytest
 
 from backend import main
@@ -118,6 +120,38 @@ async def test_poller_releases_an_unreachable_run(web, monkeypatch):
     monkeypatch.setattr(main, "EngineClient", FakeClient(*down))
     await main._poll_and_emit("p1", "room")
     assert [p["status"] for e, p in events if e == "phase_complete"] == ["failed"]
+    assert stopped == ["p1"]
+    assert "p1" not in main._runs
+
+
+async def test_unreachable_run_is_stopped_even_if_the_emit_fails(web, monkeypatch):
+    _events, stopped = web
+    attempted = []
+
+    async def broken_emit(event, payload, **_kw):
+        attempted.append(event)
+        raise RuntimeError("socket gone")
+
+    monkeypatch.setattr(main.sio, "emit", broken_emit)
+    down = [ConnectionError("down")] * main._MAX_POLL_FAILURES
+    monkeypatch.setattr(main, "EngineClient", FakeClient(*down))
+    await main._poll_and_emit("p1", "room")
+    assert attempted == ["phase_complete"]
+    assert stopped == ["p1"]
+    assert "p1" not in main._runs
+
+
+async def test_unreachable_run_is_stopped_even_if_the_emit_is_cancelled(
+    web, monkeypatch
+):
+    _events, stopped = web
+
+    async def cancelled_emit(event, payload, **_kw):
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(main.sio, "emit", cancelled_emit)
+    with pytest.raises(asyncio.CancelledError):
+        await main._abandon_run("p1", "room", main._runs["p1"]["handle"])
     assert stopped == ["p1"]
     assert "p1" not in main._runs
 
