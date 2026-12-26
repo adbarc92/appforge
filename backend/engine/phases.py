@@ -71,10 +71,32 @@ def _name(value: Any, where: str) -> str:
     return value
 
 
+def as_mapping(value: Any, where: str) -> dict:
+    """Validate an optional YAML mapping; a missing or blank one is empty."""
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        raise ValueError(f"{where} must be a mapping, got {value!r}")
+    return value
+
+
+def _order(value: Any, where: str) -> int:
+    # int() alone would read a YAML `no` as 0 and truncate 0.9 to 0.
+    try:
+        order = None if isinstance(value, bool) else int(value)
+    except (TypeError, ValueError, OverflowError):
+        order = None
+    if order is None or (isinstance(value, float) and order != value):
+        raise ValueError(f"{where} must be an integer, got {value!r}")
+    return order
+
+
 def _sim_cost(value: Any, where: str) -> float:
+    if isinstance(value, bool):  # float(True) is 1.0
+        raise ValueError(f"{where} must be a number, got {value!r}")
     try:
         cost = 0.0 if value is None else float(value)
-    except (TypeError, ValueError) as exc:
+    except (TypeError, ValueError, OverflowError) as exc:
         raise ValueError(f"{where} must be a number, got {value!r}") from exc
     if not math.isfinite(cost) or cost < 0:
         raise ValueError(f"{where} must be finite and >= 0, got {value!r}")
@@ -99,12 +121,7 @@ def _parse_phase(raw: Any) -> PhaseSpec:
     if not isinstance(raw, dict):
         raise ValueError(f"each phase must be a mapping, got {raw!r}")
     name = _name(raw.get("name"), "phase name")
-    try:
-        order = int(raw.get("order"))
-    except (TypeError, ValueError) as exc:
-        raise ValueError(
-            f"{name}.order must be an integer, got {raw.get('order')!r}"
-        ) from exc
+    order = _order(raw.get("order"), f"{name}.order")
     # YAML reads a bare `no`/`off` as False, which would otherwise count as a gate.
     gate = raw.get("gate")
     gate = "none" if gate is None else _name(gate, f"{name}.gate")
@@ -180,5 +197,12 @@ class PhasesConfig:
 
 
 def load_downgrade_paths(path: str = "config/budget.yaml") -> dict[str, str]:
-    raw = yaml.safe_load(Path(path).read_text(encoding="utf-8")) or {}
-    return raw.get("downgrade_paths") or {}
+    raw = as_mapping(yaml.safe_load(Path(path).read_text(encoding="utf-8")), path)
+    where = f"{path} downgrade_paths"
+    paths = as_mapping(raw.get("downgrade_paths"), where)
+    # Unvalidated, a bad entry only surfaces once a run has spent 85% of its
+    # budget, as a crash in every worker's claim.
+    for model, cheaper in paths.items():
+        _name(model, f"{where} key")
+        _name(cheaper, f"{where}.{model}")
+    return paths

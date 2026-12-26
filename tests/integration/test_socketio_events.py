@@ -4,26 +4,21 @@ import asyncio
 
 import pytest
 import socketio
-import uvicorn
+
+from tests.integration.app_server import running_app
 
 
 @pytest.fixture
 async def server_and_client():
     from backend.main import asgi_app  # reimport inside test to reset state if needed
 
-    config = uvicorn.Config(asgi_app, host="127.0.0.1", port=8766, log_level="warning")
-    server = uvicorn.Server(config)
-    task = asyncio.create_task(server.serve())
-    while not server.started:
-        await asyncio.sleep(0.02)
-    client = socketio.AsyncClient()
-    await client.connect("http://127.0.0.1:8766", socketio_path="/socket.io")
-    try:
-        yield server, client
-    finally:
-        await client.disconnect()
-        server.should_exit = True
-        await task
+    async with running_app(asgi_app) as (server, url):
+        client = socketio.AsyncClient()
+        try:
+            await client.connect(url, socketio_path="/socket.io")
+            yield server, client
+        finally:
+            await client.disconnect()
 
 
 @pytest.mark.asyncio

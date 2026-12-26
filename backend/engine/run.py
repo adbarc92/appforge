@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 
 from backend.engine.client import EngineClient
 from backend.engine.state_server import free_port, serve
+from backend.engine.store import check_budget_limit
 
 
 @dataclass
@@ -47,6 +48,9 @@ async def start_run(
 ) -> RunHandle:
     """Boot the state server, wait for it to accept a create_run, spawn worker
     subprocesses, and return the handle. Does NOT drive gates."""
+    # Checked here too: the boot loop below retries every error, so the server's
+    # own rejection would only surface as "state server failed to start".
+    check_budget_limit(budget_limit)
     db_path = db_path or "data/engine.db"
     port = port or free_port()
     url = f"http://{host}:{port}/mcp"
